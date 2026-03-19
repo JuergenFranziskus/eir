@@ -1,0 +1,355 @@
+use std::io::{self, Write};
+
+use crate::{
+    frontend::{
+        block::BlockID,
+        function::FunID,
+        global::GlobalID,
+        instruction::{ArgsID, Binary, Instr, JumpTarget, Test, Unary},
+        module::Module,
+        register::{RegID, VarID},
+        types::{ITy, RecTyID, Ty},
+    },
+    util::sort_set,
+};
+
+pub struct Printer<'a, O> {
+    o: O,
+    module: &'a Module,
+}
+impl<'a, O: Write> Printer<'a, O> {
+    pub fn new(o: O, module: &'a Module) -> Self {
+        Self { o, module }
+    }
+
+    pub fn print(&mut self) -> io::Result<()> {
+        for rec_ty in self.module.rec_tys() {
+            self.print_rec_ty(rec_ty)?;
+        }
+        writeln!(self.o)?;
+        writeln!(self.o)?;
+
+        for fun in self.module.funs() {
+            self.print_fun(fun)?;
+            writeln!(self.o)?;
+        }
+
+        Ok(())
+    }
+
+    fn print_rec_ty(&mut self, rec: RecTyID) -> io::Result<()> {
+        self.print_rec_ty_id(rec)?;
+        write!(self.o, " = record ")?;
+        let ty = &self.module[rec];
+        self.print_tys("{", &ty.members, "}")?;
+
+        Ok(())
+    }
+
+    fn print_fun(&mut self, fid: FunID) -> io::Result<()> {
+        let fun = &self.module[fid];
+
+        write!(self.o, "fun {} ", fun.name)?;
+        self.print_ty(fun.ret)?;
+        self.print_regs(" ( ", &fun.params, " )")?;
+        writeln!(self.o, ":")?;
+
+        let vars = sort_set(&self.module[fid].vars, |v| v.0);
+        let has_vars = !vars.is_empty();
+        for var in vars {
+            self.print_var(var)?;
+        }
+        if has_vars {
+            writeln!(self.o)?;
+        }
+
+        let blocks = sort_set(&self.module[fid].blocks, |b| b.0);
+        for block in blocks {
+            self.print_block(block)?;
+            writeln!(self.o)?;
+        }
+
+        Ok(())
+    }
+    fn print_var(&mut self, var: VarID) -> io::Result<()> {
+        let ty = self.module[var].ty;
+        write!(self.o, "  ")?;
+        self.print_var_id(var)?;
+        write!(self.o, " ")?;
+        self.print_ty(ty)?;
+        writeln!(self.o)?;
+
+        Ok(())
+    }
+    fn print_block(&mut self, bid: BlockID) -> io::Result<()> {
+        let block = &self.module[bid];
+        write!(self.o, "  ")?;
+        self.print_block_id(bid)?;
+        if !block.params.is_empty() {
+            self.print_regs(" ( ", &block.params, " )")?;
+        }
+        writeln!(self.o, ":")?;
+
+        for &instr in &block.instrs {
+            self.print_instr(instr)?;
+        }
+
+        Ok(())
+    }
+    fn print_instr(&mut self, instr: Instr) -> io::Result<()> {
+        write!(self.o, "    ")?;
+        use Instr::*;
+
+        match instr {
+            SetVoid(dst) => {
+                self.print_assign(dst)?;
+                write!(self.o, "void")?;
+            }
+            SetBool(dst, value) => {
+                self.print_assign(dst)?;
+                write!(self.o, "{value}")?;
+            }
+            SetInt(dst, value) => {
+                self.print_assign(dst)?;
+                write!(self.o, "{value}")?;
+            }
+            SetVarPtr(dst, var) => {
+                self.print_assign(dst)?;
+                write!(self.o, "var_addr ")?;
+                self.print_var_id(var)?;
+            }
+            SetGlobalPtr(dst, global) => {
+                self.print_assign(dst)?;
+                write!(self.o, "global_addr ")?;
+                self.print_global_id(global)?;
+            }
+            SetFunPtr(dst, fid) => {
+                let name = &self.module[fid].name;
+                self.print_assign(dst)?;
+                write!(self.o, "fun_addr {name}")?;
+            }
+            SetArray(dst, args) => {
+                self.print_assign(dst)?;
+                self.print_args("[ ", args, " ]")?;
+            }
+            SetArraySplat(dst, value, size) => {
+                self.print_assign(dst)?;
+                write!(self.o, "[ {size} * ")?;
+                self.print_reg(value)?;
+                write!(self.o, " ]")?;
+            }
+            SetRecord(dst, args) => {
+                self.print_assign(dst)?;
+                self.print_args("{ ", args, " }")?;
+            }
+            SetPoison(dst) => {
+                self.print_assign(dst)?;
+                write!(self.o, "poison")?;
+            }
+
+            Binary(op, dst, a, b) => self.print_binary(op, dst, a, b)?,
+            Unary(op, dst, a) => self.print_unary(op, dst, a)?,
+            Select { dst, c, a, b } => {
+                self.print_assign(dst)?;
+                self.print_reg(c)?;
+                write!(self.o, " ? ")?;
+                self.print_reg(a)?;
+                write!(self.o, " : ")?;
+                self.print_reg(b)?;
+            }
+
+            Load { dst, ptr } => {
+                self.print_assign(dst)?;
+                write!(self.o, "load ")?;
+                self.print_reg(ptr)?;
+            }
+            Store { ptr, value } => {
+                write!(self.o, "store ")?;
+                self.print_reg(ptr)?;
+                write!(self.o, " <- ")?;
+                self.print_reg(value)?;
+            }
+
+            Jump(tgt) => {
+                write!(self.o, "jump ")?;
+                self.print_jump_target(tgt)?;
+            }
+            Branch(c, t, f) => {
+                write!(self.o, "branch ")?;
+                self.print_reg(c)?;
+                write!(self.o, ", ")?;
+                self.print_jump_target(t)?;
+                write!(self.o, ", ")?;
+                self.print_jump_target(f)?;
+            }
+            Call { dst, fun, args } => {
+                self.print_assign(dst)?;
+                let name = &self.module[fun].name;
+                write!(self.o, "call {name}")?;
+                self.print_args(" ( ", args, " )")?;
+            }
+            Ret(src) => {
+                write!(self.o, "ret ")?;
+                self.print_reg(src)?;
+            }
+            or => write!(self.o, "UNPRINTABLE {or:?}")?,
+        }
+
+        writeln!(self.o)?;
+        Ok(())
+    }
+    fn print_binary(&mut self, op: Binary, dst: RegID, a: RegID, b: RegID) -> io::Result<()> {
+        self.print_assign(dst)?;
+        let name = match op {
+            Binary::Add => "add",
+            Binary::Sub => "sub",
+            Binary::Mul => "mul",
+            Binary::IDiv => "idiv",
+            Binary::UDiv => "udiv",
+            Binary::IMod => "imod",
+            Binary::UMod => "umod",
+            Binary::And => "and",
+            Binary::Or => "or",
+            Binary::Xor => "xor",
+            Binary::Shl => "shl",
+            Binary::Shr => "shr",
+            Binary::Sar => "sar",
+            Binary::Test(test) => match test {
+                Test::Equal => "test.e",
+                Test::NotEqual => "test.ne",
+                Test::Above => "test.a",
+                Test::AboveEqual => "test.ae",
+                Test::Below => "test.b",
+                Test::BelowEqual => "test.be",
+                Test::Greater => "test.g",
+                Test::GreaterEqual => "test.ge",
+                Test::Less => "test.l",
+                Test::LessEqual => "test.le",
+            },
+        };
+
+        write!(self.o, "{name} ")?;
+        self.print_reg(a)?;
+        write!(self.o, ", ")?;
+        self.print_reg(b)?;
+
+        Ok(())
+    }
+    fn print_unary(&mut self, op: Unary, dst: RegID, a: RegID) -> io::Result<()> {
+        self.print_assign(dst)?;
+
+        let name = match op {
+            Unary::Neg => "neg",
+            Unary::Not => "not",
+            Unary::Sext => "sext",
+            Unary::Zext => "zext",
+            Unary::Trunc => "trunc",
+            Unary::IntToPtr => "itp",
+            Unary::PtrToInt => "pti",
+            Unary::Freeze => "freeze",
+        };
+
+        write!(self.o, "{name} ")?;
+        self.print_reg(a)?;
+
+        Ok(())
+    }
+
+    fn print_jump_target(&mut self, tgt: JumpTarget) -> io::Result<()> {
+        self.print_block_id(tgt.block)?;
+        let empty = self.module[tgt.args].regs.is_empty();
+        if !empty {
+            self.print_args(" ( ", tgt.args, " ) ")?;
+        }
+
+        Ok(())
+    }
+    fn print_args(&mut self, prefix: &str, args: ArgsID, suffix: &str) -> io::Result<()> {
+        let regs = &self.module[args].regs;
+        self.print_regs(prefix, regs, suffix)?;
+        Ok(())
+    }
+    fn print_global_id(&mut self, gid: GlobalID) -> io::Result<()> {
+        write!(self.o, "@{}", gid.0)?;
+        Ok(())
+    }
+    fn print_block_id(&mut self, bid: BlockID) -> io::Result<()> {
+        write!(self.o, "${}", bid.0)?;
+        Ok(())
+    }
+    fn print_var_id(&mut self, var: VarID) -> io::Result<()> {
+        write!(self.o, "&{}", var.0)?;
+        Ok(())
+    }
+    fn print_assign(&mut self, reg: RegID) -> io::Result<()> {
+        self.print_reg(reg)?;
+        write!(self.o, " = ")?;
+        Ok(())
+    }
+    fn print_regs(&mut self, prefix: &str, regs: &[RegID], suffix: &str) -> io::Result<()> {
+        write!(self.o, "{prefix}")?;
+        for (i, &reg) in regs.iter().enumerate() {
+            let last = i == regs.len() - 1;
+            self.print_reg(reg)?;
+            if !last {
+                write!(self.o, ", ")?;
+            }
+        }
+
+        write!(self.o, "{suffix}")?;
+
+        Ok(())
+    }
+    fn print_reg(&mut self, reg: RegID) -> io::Result<()> {
+        let ty = self.module[reg].ty;
+        write!(self.o, "%{} ", reg.0)?;
+        self.print_ty(ty)?;
+
+        Ok(())
+    }
+
+    fn print_ty(&mut self, ty: Ty) -> io::Result<()> {
+        match ty {
+            Ty::Void => write!(self.o, "void")?,
+            Ty::Bool => write!(self.o, "bool")?,
+            Ty::Int(ity) => {
+                let name = match ity {
+                    ITy::I8 => "i8",
+                    ITy::I16 => "i16",
+                    ITy::I32 => "i32",
+                    ITy::I64 => "i64",
+                };
+                write!(self.o, "{name}")?;
+            }
+            Ty::Ptr => write!(self.o, "ptr")?,
+            Ty::Arr(arr_ty_id) => {
+                let arr_ty = &self.module[arr_ty_id];
+                let size = arr_ty.size;
+                let elem = arr_ty.element;
+                write!(self.o, "[{size}]")?;
+                self.print_ty(elem)?;
+            }
+            Ty::Rec(rec_ty_id) => self.print_rec_ty_id(rec_ty_id)?,
+        }
+
+        Ok(())
+    }
+    fn print_tys(&mut self, prefix: &str, tys: &[Ty], suffix: &str) -> io::Result<()> {
+        write!(self.o, "{prefix}")?;
+        for (i, &ty) in tys.iter().enumerate() {
+            let last = i == tys.len() - 1;
+            self.print_ty(ty)?;
+            if !last {
+                write!(self.o, ", ")?;
+            }
+        }
+
+        write!(self.o, "{suffix}")?;
+
+        Ok(())
+    }
+    fn print_rec_ty_id(&mut self, rec_ty_id: RecTyID) -> io::Result<()> {
+        write!(self.o, "#{}", rec_ty_id.0)?;
+        Ok(())
+    }
+}
