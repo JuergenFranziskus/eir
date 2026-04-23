@@ -35,8 +35,10 @@ impl IndexMut<GlobalID> for Vec<Global> {
 
 pub enum GlobalMode {
     Extern,
-    Uninitialized,
-    Initialized(GlobalInitializer),
+    Define {
+        export: bool,
+        init: Option<GlobalInitializer>,
+    },
 }
 
 pub enum GlobalInitializer {

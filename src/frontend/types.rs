@@ -28,7 +28,7 @@ impl Ty {
             Self::Arr(arr_id) => {
                 let arr_ty = module[arr_id];
                 let base = arr_ty.element.layout(module);
-                base.repeated(arr_ty.size).0
+                base.repeated(arr_ty.size).0.padded_to_align()
             }
             Self::Rec(rec_id) => {
                 let rec_ty = &module[rec_id];

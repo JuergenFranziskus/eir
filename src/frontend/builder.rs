@@ -84,11 +84,16 @@ impl<'a> Builder<'a> {
     pub fn create_global(&mut self, name: impl Into<String>, ty: impl Into<Ty>) -> GlobalID {
         self.module.add_global(name, ty)
     }
-    pub fn set_global_uninitialized(&mut self, global: GlobalID) {
-        self.module.set_global_uninitialized(global);
+    pub fn set_global_uninitialized(&mut self, global: GlobalID, export: bool) {
+        self.module.set_global_uninitialized(global, export);
     }
-    pub fn set_global_initialized(&mut self, global: GlobalID, init: impl Into<GlobalInitializer>) {
-        self.module.set_global_initialized(global, init);
+    pub fn set_global_initialized(
+        &mut self,
+        global: GlobalID,
+        export: bool,
+        init: impl Into<GlobalInitializer>,
+    ) {
+        self.module.set_global_initialized(global, export, init);
     }
 
     pub fn add_reg(&mut self, ty: impl Into<Ty>) -> RegID {
@@ -133,7 +138,7 @@ impl<'a> Builder<'a> {
         let block = self.block.unwrap();
         self.module.add_instr(block, instr);
     }
-    fn make_value(&mut self, value: impl Into<Value>) -> RegID {
+    fn make_value(&mut self, value: impl Into<Value>, want_ty: Option<Ty>) -> RegID {
         let v: Value = value.into();
         match v {
             Value::Void => {
@@ -148,6 +153,11 @@ impl<'a> Builder<'a> {
                 reg
             }
             Value::Int(val, ity) => {
+                let ity = if let Some(Ty::Int(ity)) = want_ty {
+                    ity
+                } else {
+                    ity
+                };
                 let reg = self.add_reg(ity);
                 self.add_instr(Instr::SetInt(reg, val));
                 reg
@@ -155,8 +165,8 @@ impl<'a> Builder<'a> {
         }
     }
     fn add_int_int_instr(&mut self, op: Binary, a: impl Into<Value>, b: impl Into<Value>) -> RegID {
-        let a = self.make_value(a);
-        let b = self.make_value(b);
+        let a = self.make_value(a, None);
+        let b = self.make_value(b, Some(self.module[a].ty));
         let Ty::Int(ty) = self.module[a].ty else {
             panic!()
         };
@@ -167,8 +177,8 @@ impl<'a> Builder<'a> {
         dst
     }
     fn add_test_instr(&mut self, cc: Test, a: impl Into<Value>, b: impl Into<Value>) -> RegID {
-        let a = self.make_value(a);
-        let b = self.make_value(b);
+        let a = self.make_value(a, None);
+        let b = self.make_value(b, Some(self.module[a].ty));
         let dst = self.add_reg(Ty::Bool);
 
         self.add_instr(Instr::Binary(Binary::Test(cc), dst, a, b));
@@ -176,7 +186,7 @@ impl<'a> Builder<'a> {
         dst
     }
     fn add_int_instr(&mut self, op: Unary, a: impl Into<Value>) -> RegID {
-        let a = self.make_value(a);
+        let a = self.make_value(a, None);
         let Ty::Int(ty) = self.module[a].ty else {
             panic!()
         };
@@ -185,7 +195,7 @@ impl<'a> Builder<'a> {
         dst
     }
     fn add_cast_instr(&mut self, to: impl Into<Ty>, op: Unary, a: impl Into<Value>) -> RegID {
-        let a = self.make_value(a);
+        let a = self.make_value(a, None);
         let dst = self.add_reg(to);
         self.add_instr(Instr::Unary(op, dst, a));
         dst
@@ -193,7 +203,7 @@ impl<'a> Builder<'a> {
     fn make_values(&mut self, values: impl Into<Values>) -> ArgsID {
         let args = self.create_args();
         for arg in values.into().0 {
-            let reg = self.make_value(arg);
+            let reg = self.make_value(arg, None);
             self.create_arg(args, reg);
         }
 
@@ -208,7 +218,7 @@ impl<'a> Builder<'a> {
     }
 
     pub fn set(&mut self, value: impl Into<Value>) -> RegID {
-        self.make_value(value)
+        self.make_value(value, None)
     }
     pub fn set_var_ptr(&mut self, var: VarID) -> RegID {
         let dst = self.add_reg(Ty::Ptr);
@@ -234,7 +244,7 @@ impl<'a> Builder<'a> {
         dst
     }
     pub fn set_array_splat(&mut self, value: impl Into<Value>, size: u64) -> RegID {
-        let value = self.make_value(value);
+        let value = self.make_value(value, None);
         let ty = self.module[value].ty;
         let arr_ty = self.module.add_arr_ty(size, ty);
         let dst = self.add_reg(arr_ty);
@@ -357,9 +367,9 @@ impl<'a> Builder<'a> {
         a: impl Into<Value>,
         b: impl Into<Value>,
     ) -> RegID {
-        let a = self.make_value(a);
-        let b = self.make_value(b);
-        let c = self.make_value(c);
+        let a = self.make_value(a, Some(Ty::Bool));
+        let b = self.make_value(b, None);
+        let c = self.make_value(c, Some(self.module[b].ty));
         let ty = self.module[a].ty;
         let dst = self.add_reg(ty);
         self.add_instr(Instr::Select { dst, c, a, b });
@@ -372,7 +382,7 @@ impl<'a> Builder<'a> {
         dst
     }
     pub fn store(&mut self, ptr: RegID, value: impl Into<Value>) {
-        let value = self.make_value(value);
+        let value = self.make_value(value, None);
         self.add_instr(Instr::Store { ptr, value });
     }
 
@@ -386,7 +396,7 @@ impl<'a> Builder<'a> {
         t: impl Into<BranchTarget>,
         f: impl Into<BranchTarget>,
     ) {
-        let c = self.make_value(c);
+        let c = self.make_value(c, Some(Ty::Bool));
         let t = self.make_branch_target(t);
         let f = self.make_branch_target(f);
         self.add_instr(Instr::Branch(c, t, f));
@@ -399,7 +409,7 @@ impl<'a> Builder<'a> {
         dst
     }
     pub fn ret(&mut self, value: impl Into<Value>) {
-        let value = self.make_value(value);
+        let value = self.make_value(value, None);
         self.add_instr(Instr::Ret(value))
     }
 
@@ -410,7 +420,7 @@ impl<'a> Builder<'a> {
         index: impl Into<Value>,
     ) -> RegID {
         let elem = elem.into();
-        let index = self.make_value(index);
+        let index = self.make_value(index, None);
         let dst = self.add_reg(Ty::Ptr);
         self.add_instr(Instr::IndexArray {
             dst,
@@ -432,7 +442,7 @@ impl<'a> Builder<'a> {
     }
 
     pub fn get_element(&mut self, array: RegID, index: impl Into<Value>) -> RegID {
-        let index = self.make_value(index);
+        let index = self.make_value(index, None);
         let Ty::Arr(ty) = self.module[array].ty else {
             panic!()
         };
@@ -451,8 +461,8 @@ impl<'a> Builder<'a> {
         index: impl Into<Value>,
         value: impl Into<Value>,
     ) -> RegID {
-        let value = self.make_value(value);
-        let index = self.make_value(index);
+        let value = self.make_value(value, None);
+        let index = self.make_value(index, None);
         let Ty::Arr(ty) = self.module[array].ty else {
             panic!()
         };
@@ -480,7 +490,7 @@ impl<'a> Builder<'a> {
         dst
     }
     pub fn set_member(&mut self, record: RegID, index: u64, value: impl Into<Value>) -> RegID {
-        let value = self.make_value(value);
+        let value = self.make_value(value, None);
         let Ty::Rec(ty) = self.module[record].ty else {
             panic!()
         };
@@ -501,7 +511,7 @@ impl<'a> Builder<'a> {
         args: impl Into<Values>,
     ) -> RegID {
         let dst = self.add_reg(ty);
-        let call_id = self.make_value(call_id);
+        let call_id = self.make_value(call_id, None);
         let args = self.make_values(args);
         self.add_instr(Instr::SyscallX64Linux(dst, call_id, args));
         dst
@@ -644,6 +654,18 @@ impl<const I: usize> From<[RegID; I]> for Values {
 impl From<&[Value]> for Values {
     fn from(value: &[Value]) -> Self {
         Self(value.into())
+    }
+}
+impl From<Vec<RegID>> for Values {
+    fn from(value: Vec<RegID>) -> Self {
+        let values = value.into_iter().map(|v| Value::Reg(v)).collect();
+        Self(values)
+    }
+}
+impl From<&[RegID]> for Values {
+    fn from(value: &[RegID]) -> Self {
+        let values = value.into_iter().map(|&v| Value::Reg(v)).collect();
+        Self(values)
     }
 }
 

@@ -29,6 +29,49 @@ impl<O: Write> Nasm<O> {
         writeln!(self.o, "global {label}")?;
         Ok(())
     }
+    pub fn text(&mut self) -> io::Result<()> {
+        writeln!(self.o, "section .text")?;
+        Ok(())
+    }
+    pub fn data(&mut self) -> io::Result<()> {
+        writeln!(self.o, "section .data")?;
+        Ok(())
+    }
+    pub fn bss(&mut self) -> io::Result<()> {
+        writeln!(self.o, "section .bss")?;
+        Ok(())
+    }
+    pub fn resb(&mut self, bytes: u64, label: Option<&str>) -> io::Result<()> {
+        if let Some(label) = label {
+            writeln!(self.o, "{label} resb {bytes}")?;
+        } else {
+            writeln!(self.o, "    resb {bytes}")?;
+        }
+        Ok(())
+    }
+    pub fn db(&mut self, bytes: &[u8], label: Option<&str>) -> io::Result<()> {
+        if let Some(label) = label {
+            write!(self.o, "{label} db ")?;
+        } else {
+            write!(self.o, "    db ")?;
+        }
+
+        let mut comma = false;
+        for byte in bytes {
+            if comma {
+                write!(self.o, ", ")?;
+            }
+            write!(self.o, "{byte}")?;
+            comma = true;
+        }
+
+        writeln!(self.o)?;
+        Ok(())
+    }
+    pub fn comment(&mut self, comment: &str) -> io::Result<()> {
+        writeln!(self.o, "    ; {comment}")?;
+        Ok(())
+    }
 
     fn print_arg<'a>(&mut self, a: impl Into<Arg<'a>>) -> io::Result<()> {
         let a = a.into();
@@ -214,6 +257,23 @@ impl<O: Write> Nasm<O> {
 
         Ok(())
     }
+    fn print_binary_cc_instr<'a, 'b>(
+        &mut self,
+        cc: Cc,
+        name: &str,
+        dst: impl Into<Arg<'a>>,
+        src: impl Into<Arg<'b>>,
+    ) -> io::Result<()> {
+        write!(self.o, "    {name}")?;
+        self.print_cc(cc)?;
+        write!(self.o, " ")?;
+        self.print_arg(dst)?;
+        write!(self.o, ", ")?;
+        self.print_arg(src)?;
+        writeln!(self.o)?;
+
+        Ok(())
+    }
     fn print_unary_instr<'a>(&mut self, name: &str, dst: impl Into<Arg<'a>>) -> io::Result<()> {
         write!(self.o, "    {name} ")?;
         self.print_arg(dst)?;
@@ -252,11 +312,43 @@ impl<O: Write> Nasm<O> {
     pub fn call<'a>(&mut self, dst: impl Into<Arg<'a>>) -> io::Result<()> {
         self.print_unary_instr("call", dst)
     }
+    pub fn cmp<'a, 'b>(
+        &mut self,
+        dst: impl Into<Arg<'a>>,
+        src: impl Into<Arg<'b>>,
+    ) -> io::Result<()> {
+        self.print_binary_instr("cmp", dst, src)
+    }
+    pub fn cwd(&mut self) -> io::Result<()> {
+        self.print_nullary_instr("cwd")
+    }
+    pub fn cdq(&mut self) -> io::Result<()> {
+        self.print_nullary_instr("cdq")
+    }
+    pub fn cqo(&mut self) -> io::Result<()> {
+        self.print_nullary_instr("cqo")
+    }
+    pub fn div<'a>(&mut self, src: impl Into<Arg<'a>>) -> io::Result<()> {
+        self.print_unary_instr("div", src)
+    }
+    pub fn idiv<'a>(&mut self, src: impl Into<Arg<'a>>) -> io::Result<()> {
+        self.print_unary_instr("div", src)
+    }
+    pub fn imul2<'a, 'b>(
+        &mut self,
+        dst: impl Into<Arg<'a>>,
+        src: impl Into<Arg<'b>>,
+    ) -> io::Result<()> {
+        self.print_binary_instr("imul", dst, src)
+    }
     pub fn jcc<'a>(&mut self, cc: Cc, dst: impl Into<Arg<'a>>) -> io::Result<()> {
         self.print_unary_cc_instr("j", cc, dst)
     }
     pub fn jmp<'a>(&mut self, dst: impl Into<Arg<'a>>) -> io::Result<()> {
         self.print_unary_instr("jmp", dst)
+    }
+    pub fn lea<'b>(&mut self, dst: Reg, src: Mem<'b>) -> io::Result<()> {
+        self.print_binary_instr("lea", dst, src)
     }
     pub fn mov<'a, 'b>(
         &mut self,
@@ -264,6 +356,14 @@ impl<O: Write> Nasm<O> {
         src: impl Into<Arg<'b>>,
     ) -> io::Result<()> {
         self.print_binary_instr("mov", dst, src)
+    }
+    pub fn cmov<'a, 'b>(
+        &mut self,
+        cc: Cc,
+        dst: impl Into<Arg<'a>>,
+        src: impl Into<Arg<'b>>,
+    ) -> io::Result<()> {
+        self.print_binary_cc_instr(cc, "cmov", dst, src)
     }
     pub fn movsx<'a, 'b>(
         &mut self,
@@ -336,6 +436,10 @@ impl<O: Write> Nasm<O> {
     ) -> io::Result<()> {
         self.print_binary_instr("sar", dst, src)
     }
+    pub fn setcc<'a>(&mut self, cc: Cc, dst: impl Into<Arg<'a>>) -> io::Result<()> {
+        self.print_unary_cc_instr("set", cc, dst)
+    }
+
     pub fn shl<'a, 'b>(
         &mut self,
         dst: impl Into<Arg<'a>>,
@@ -381,4 +485,8 @@ pub enum Cc {
     Ge,
     L,
     Le,
+}
+
+fn is_ascii_printable(c: u8) -> bool {
+    c > 32 && c < 128 && c != b'\"'
 }

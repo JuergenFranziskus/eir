@@ -49,6 +49,9 @@ impl Module {
     pub fn funs(&self) -> impl Iterator<Item = FunID> {
         (0..self.funs.len()).map(|i| FunID(i))
     }
+    pub fn globals(&self) -> impl Iterator<Item = GlobalID> {
+        (0..self.globals.len()).map(|i| GlobalID(i))
+    }
 
     pub fn add_arr_ty(&mut self, size: u64, element: impl Into<Ty>) -> ArrTyID {
         let arr_ty = ArrTy {
@@ -146,11 +149,19 @@ impl Module {
         self.globals.push(global);
         id
     }
-    pub fn set_global_uninitialized(&mut self, global: GlobalID) {
-        self.globals[global].mode = GlobalMode::Uninitialized;
+    pub fn set_global_uninitialized(&mut self, global: GlobalID, export: bool) {
+        self.globals[global].mode = GlobalMode::Define { export, init: None };
     }
-    pub fn set_global_initialized(&mut self, global: GlobalID, init: impl Into<GlobalInitializer>) {
-        self.globals[global].mode = GlobalMode::Initialized(init.into());
+    pub fn set_global_initialized(
+        &mut self,
+        global: GlobalID,
+        export: bool,
+        init: impl Into<GlobalInitializer>,
+    ) {
+        self.globals[global].mode = GlobalMode::Define {
+            export,
+            init: Some(init.into()),
+        };
     }
 }
 impl Index<ArrTyID> for Module {
@@ -198,5 +209,11 @@ impl Index<BlockID> for Module {
     type Output = Block;
     fn index(&self, index: BlockID) -> &Self::Output {
         &self.blocks[index]
+    }
+}
+impl Index<GlobalID> for Module {
+    type Output = Global;
+    fn index(&self, index: GlobalID) -> &Self::Output {
+        &self.globals[index]
     }
 }

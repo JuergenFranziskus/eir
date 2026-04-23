@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+};
 
 use crate::{
     frontend::{
@@ -16,10 +19,19 @@ use crate::{
 pub struct Printer<'a, O> {
     o: O,
     module: &'a Module,
+    regs: HashMap<RegID, u64>,
+    blocks: HashMap<BlockID, u64>,
+    vars: HashMap<VarID, u64>,
 }
 impl<'a, O: Write> Printer<'a, O> {
     pub fn new(o: O, module: &'a Module) -> Self {
-        Self { o, module }
+        Self {
+            o,
+            module,
+            regs: HashMap::new(),
+            blocks: HashMap::new(),
+            vars: HashMap::new(),
+        }
     }
 
     pub fn print(&mut self) -> io::Result<()> {
@@ -41,12 +53,16 @@ impl<'a, O: Write> Printer<'a, O> {
         self.print_rec_ty_id(rec)?;
         write!(self.o, " = record ")?;
         let ty = &self.module[rec];
-        self.print_tys("{", &ty.members, "}")?;
+        self.print_tys("{ ", &ty.members, " }")?;
 
         Ok(())
     }
 
     fn print_fun(&mut self, fid: FunID) -> io::Result<()> {
+        self.regs.clear();
+        self.blocks.clear();
+        self.vars.clear();
+
         let fun = &self.module[fid];
 
         write!(self.o, "fun {} ", fun.name)?;
@@ -192,6 +208,47 @@ impl<'a, O: Write> Printer<'a, O> {
                 write!(self.o, "ret ")?;
                 self.print_reg(src)?;
             }
+
+            IndexArray {
+                dst,
+                ptr,
+                elem,
+                index,
+            } => {
+                self.print_assign(dst)?;
+                write!(self.o, "index []")?;
+                self.print_ty(elem)?;
+                write!(self.o, ", ")?;
+                self.print_reg(ptr)?;
+                write!(self.o, ", ")?;
+                self.print_reg(index)?;
+            }
+            IndexRecord {
+                dst,
+                ptr,
+                rec,
+                index,
+            } => {
+                self.print_assign(dst)?;
+                write!(self.o, "index ")?;
+                self.print_ty(rec.into())?;
+                write!(self.o, ", ")?;
+                self.print_reg(ptr)?;
+                write!(self.o, ", {index}")?;
+            }
+            GetMember { dst, rec, index } => {
+                self.print_assign(dst)?;
+                write!(self.o, "get_member ")?;
+                self.print_reg(rec)?;
+                write!(self.o, ", {index}")?;
+            }
+
+            SyscallX64Linux(dst, call_num, args) => {
+                self.print_assign(dst)?;
+                write!(self.o, "syscall ")?;
+                self.print_reg(call_num)?;
+                self.print_args("( ", args, " )")?;
+            }
             or => write!(self.o, "UNPRINTABLE {or:?}")?,
         }
 
@@ -274,11 +331,22 @@ impl<'a, O: Write> Printer<'a, O> {
         Ok(())
     }
     fn print_block_id(&mut self, bid: BlockID) -> io::Result<()> {
-        write!(self.o, "${}", bid.0)?;
+        if !self.blocks.contains_key(&bid) {
+            let i = self.blocks.len();
+            self.blocks.insert(bid, i as u64);
+        }
+        let i = self.blocks[&bid];
+        write!(self.o, "${i}")?;
         Ok(())
     }
     fn print_var_id(&mut self, var: VarID) -> io::Result<()> {
-        write!(self.o, "&{}", var.0)?;
+        if !self.vars.contains_key(&var) {
+            let i = self.vars.len();
+            self.vars.insert(var, i as u64);
+        }
+
+        let i = self.vars[&var];
+        write!(self.o, "&{i}",)?;
         Ok(())
     }
     fn print_assign(&mut self, reg: RegID) -> io::Result<()> {
@@ -301,8 +369,14 @@ impl<'a, O: Write> Printer<'a, O> {
         Ok(())
     }
     fn print_reg(&mut self, reg: RegID) -> io::Result<()> {
+        if !self.regs.contains_key(&reg) {
+            let i = self.regs.len();
+            self.regs.insert(reg, i as u64);
+        }
+
+        let i = self.regs[&reg];
         let ty = self.module[reg].ty;
-        write!(self.o, "%{} ", reg.0)?;
+        write!(self.o, "%{i} ")?;
         self.print_ty(ty)?;
 
         Ok(())
