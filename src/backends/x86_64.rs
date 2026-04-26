@@ -1,9 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Write},
 };
 
-use crate::frontend::register::RegID as IReg;
+use crate::frontend::{instruction::Value, register::RegID as IReg};
 use crate::{
     backends::x86_64::writer::nasm::Cc,
     frontend::{
@@ -34,14 +34,16 @@ pub struct CodeGenX86_64<'a, O> {
     out: Nasm<O>,
     os: Option<Os>,
     module: &'a Module,
-    regs: HashMap<IReg, Mem<'static>>,
-    vars: HashMap<VarID, Mem<'static>>,
+    regs: HashMap<IReg, Mem<'a>>,
+    vars: HashMap<VarID, Mem<'a>>,
+    ptrs: HashMap<IReg, Mem<'a>>,
     rsp: i64,
 
     local_counter: u64,
     blocks: HashMap<BlockID, String>,
 
     in_fun: Option<FunID>,
+
 }
 impl<'a, O: Write> CodeGenX86_64<'a, O> {
     pub fn new(out: O, module: &'a Module) -> Self {
@@ -56,12 +58,14 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
             module,
             regs: HashMap::new(),
             vars: HashMap::new(),
+            ptrs: HashMap::new(),
             rsp: 0,
 
             local_counter: 0,
             blocks: HashMap::new(),
 
             in_fun: None,
+
         }
     }
 
@@ -109,8 +113,7 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
 
                 if let Some(init) = init {
                     match init {
-                        GlobalInitializer::Bool(_) => todo!(),
-                        GlobalInitializer::Int(_) => todo!(),
+                        GlobalInitializer::Value(_) => todo!(),
                         GlobalInitializer::String(string) => {
                             self.out.db(string.as_bytes(), Some(name))?
                         }
@@ -149,6 +152,7 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
     fn init_new_fun(&mut self) {
         self.regs.clear();
         self.vars.clear();
+        self.ptrs.clear();
         self.rsp = 0;
     }
     fn begin_fun(&mut self) -> io::Result<()> {
@@ -189,7 +193,23 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
             self.regs.insert(reg, RBP.mem() + self.rsp + offset);
         }
 
+
         Ok(())
+    }
+    fn collect_known_ptrs(&mut self) {
+        let fid = self.in_fun.unwrap();
+        for &block in &self.module[fid].blocks {
+            for &instr in &self.module[block].instrs {
+                if let Instr::SetVarPtr(dst, var) = instr {
+                    let mem = self.vars[&var];
+                    self.ptrs.insert(dst, mem);
+                }
+                else if let Instr::SetGlobalPtr(dst, global) = instr {
+                    let mem = Mem::new() + &self.module[global].name;
+                    self.ptrs.insert(dst, mem);
+                }
+            }
+        }
     }
 
     fn get_simple_cc_staging_layout(&self, fid: FunID) -> (Layout, Vec<i64>) {
@@ -222,6 +242,7 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
         }
 
         self.alloc_vars_regs()?;
+        self.collect_known_ptrs();
 
         Ok(())
     }
@@ -231,28 +252,22 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
         self.alloc(layout.size())?;
         for (arg, offset) in self.module[args].regs.iter().copied().zip(offsets) {
             let to = RBP.mem() + self.rsp + offset;
-            let from = self.regs[&arg];
-            let arg_layout = self.module[arg].ty.layout(self.module);
-            self.memcpy(to, from, arg_layout)?;
+            self.move_value_to_mem(to, arg)?;
         }
 
         let name = &self.module[fun].name;
         self.out.call(name)?;
 
-        let to = self.regs[&dst];
         let from = RBP.mem() + self.rsp;
-        let ret_layout = self.module[fun].ret.layout(self.module);
-        self.memcpy(to, from, ret_layout)?;
+        self.move_mem_to_ireg(dst, from)?;
 
-        self.free(layout.size())?;
+        self.free(layout.size())?;        
 
         Ok(())
     }
-    fn gen_ret_simple_cc(&mut self, value: IReg) -> io::Result<()> {
+    fn gen_ret_simple_cc(&mut self, value: Value) -> io::Result<()> {
         let to = RBP.mem() + 16;
-        let from = self.regs[&value];
-        let layout = self.module[value].ty.layout(self.module);
-        self.memcpy(to, from, layout)?;
+        self.move_value_to_mem(to, value)?;
         self.out.mov(RSP, RBP)?;
         self.out.pop(RBP)?;
         self.out.ret()?;
@@ -282,56 +297,18 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
     }
     fn gen_instr(&mut self, instr: Instr) -> io::Result<()> {
         self.out.comment(&format!("{instr:?}"))?;
-
+        #[allow(unused_variables)]
         match instr {
-            Instr::SetVoid(_dst) => (),
-            Instr::SetBool(dst, value) => self.gen_set_bool(dst, value)?,
-            Instr::SetInt(dst, value) => self.gen_set_int(dst, value)?,
-            Instr::SetVarPtr(dst, var) => self.gen_set_var_ptr(dst, var)?,
-            Instr::SetGlobalPtr(dst, global) => self.gen_set_global_ptr(dst, global)?,
-            Instr::SetArraySplat(dst, value, size) => self.gen_set_arr_splat(dst, value, size)?,
+            Instr::Set(dst, value) => self.gen_set(dst, value)?,
+            Instr::SetVarPtr(dst, var_id) => self.gen_set_var_ptr(dst, var_id)?,
+            Instr::SetGlobalPtr(dst, global_id) => self.set_global_ptr(dst, global_id)?,
+            Instr::SetFunPtr(dst, fun_id) => todo!(),
+            Instr::SetArray(dst, args) => todo!(),
+            Instr::SetArraySplat(dst, value) => self.gen_set_array_splat(dst, value)?,
             Instr::SetRecord(dst, args) => self.gen_set_record(dst, args)?,
-            Instr::Binary(Binary::Add, dst, a, b) => self.gen_add(dst, a, b)?,
-            Instr::Binary(Binary::Sub, dst, a, b) => self.gen_sub(dst, a, b)?,
-            Instr::Binary(Binary::Mul, dst, a, b) => self.gen_mul(dst, a, b)?,
-            Instr::Binary(Binary::UDiv, dst, a, b) => self.gen_udiv(dst, a, b)?,
-            Instr::Binary(Binary::IDiv, dst, a, b) => self.gen_idiv(dst, a, b)?,
-            Instr::Binary(Binary::UMod, dst, a, b) => self.gen_umod(dst, a, b)?,
-            Instr::Binary(Binary::IMod, dst, a, b) => self.gen_imod(dst, a, b)?,
-            Instr::Binary(Binary::Test(Test::Equal), dst, a, b) => {
-                self.gen_test_eq(dst, a, b, false)?
-            }
-            Instr::Binary(Binary::Test(Test::NotEqual), dst, a, b) => {
-                self.gen_test_eq(dst, a, b, true)?
-            }
-            Instr::Binary(Binary::Test(Test::Less), dst, a, b) => {
-                self.gen_test(dst, a, b, Cc::L)?
-            }
-            Instr::Binary(Binary::Test(Test::LessEqual), dst, a, b) => {
-                self.gen_test(dst, a, b, Cc::Le)?
-            }
-            Instr::Binary(Binary::Test(Test::Greater), dst, a, b) => {
-                self.gen_test(dst, a, b, Cc::G)?
-            }
-            Instr::Binary(Binary::Test(Test::GreaterEqual), dst, a, b) => {
-                self.gen_test(dst, a, b, Cc::Ge)?
-            }
-            Instr::Binary(Binary::Test(Test::Above), dst, a, b) => {
-                self.gen_test(dst, a, b, Cc::A)?
-            }
-            Instr::Binary(Binary::Test(Test::AboveEqual), dst, a, b) => {
-                self.gen_test(dst, a, b, Cc::Ae)?
-            }
-            Instr::Binary(Binary::Test(Test::Below), dst, a, b) => {
-                self.gen_test(dst, a, b, Cc::B)?
-            }
-            Instr::Binary(Binary::Test(Test::BelowEqual), dst, a, b) => {
-                self.gen_test(dst, a, b, Cc::Be)?
-            }
-            Instr::Unary(Unary::Neg, dst, a) => self.gen_neg(dst, a)?,
-            Instr::Unary(Unary::Sext, dst, a) => self.gen_sext(dst, a)?,
-            Instr::Unary(Unary::Zext, dst, a) => self.gen_zext(dst, a)?,
-            Instr::Unary(Unary::Trunc, dst, a) => self.gen_trunc(dst, a)?,
+            Instr::SetPoison(dst) => todo!(),
+            Instr::Binary(binary, dst, a, b) => self.gen_binary(binary, dst, a, b)?,
+            Instr::Unary(unary, dst, a) => self.gen_unary(unary, dst, a)?,
             Instr::Select { dst, c, a, b } => self.gen_select(dst, c, a, b)?,
             Instr::Load { dst, ptr } => self.gen_load(dst, ptr)?,
             Instr::Store { ptr, value } => self.gen_store(ptr, value)?,
@@ -339,427 +316,331 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
             Instr::Branch(c, t, f) => self.gen_branch(c, t, f)?,
             Instr::Call { dst, fun, args } => self.gen_call(dst, fun, args)?,
             Instr::Ret(value) => self.gen_ret(value)?,
-            Instr::IndexArray {
-                dst,
-                ptr,
-                elem,
-                index,
-            } => self.gen_index_array(dst, ptr, elem, index)?,
+            Instr::IndexArray { dst, ptr, elem, index } => self.gen_index_array(dst, ptr, elem, index)?,
+            Instr::IndexRecord { dst, ptr, rec, index } => todo!(),
+            Instr::GetElement { dst, arr, index } => todo!(),
+            Instr::SetElement { dst, arr, index, value } => todo!(),
             Instr::GetMember { dst, rec, index } => self.gen_get_member(dst, rec, index)?,
-            Instr::SyscallX64Linux(dst, call_num, args) => {
-                self.gen_syscall_linux_x86_64(dst, call_num, args)?
-            }
-            or => todo!("cannot yet compile {or:?}"),
+            Instr::SetMember { dst, rec, index, value } => todo!(),
+            Instr::SyscallX64Linux(dst, call_num, args) => self.gen_syscall_linux_x64(dst, call_num, args)?,
         }
         Ok(())
     }
 
-    fn gen_set_bool(&mut self, dst: IReg, value: bool) -> io::Result<()> {
-        let value = if value { 1 } else { 0 };
-        let mem = self.regs[&dst];
-        self.out.mov(mem + RSize::Byte, value)?;
-
-        Ok(())
-    }
-    fn gen_set_int(&mut self, dst: IReg, value: i64) -> io::Result<()> {
-        let mem = self.regs[&dst];
-        let int = self.module[dst].ty.as_int();
-        let size = self.int_rsize(int);
-
-        self.out.mov(RAX + size, value)?;
-        self.out.mov(mem, RAX + size)?;
+    fn gen_set(&mut self, dst: IReg, value: Value) -> io::Result<()> {
+        self.move_value_to_ireg(dst, value)?;
 
         Ok(())
     }
     fn gen_set_var_ptr(&mut self, dst: IReg, var: VarID) -> io::Result<()> {
-        let slot = self.vars[&var];
-        self.out.lea(RAX, slot)?;
-        let to = self.regs[&dst];
-        self.out.mov(to, RAX)?;
+        let var_mem = self.vars[&var];
+        self.out.lea(RBX, var_mem)?;
+        self.move_reg_to_ireg(dst, RBX)?;
         Ok(())
     }
-    fn gen_set_global_ptr(&mut self, dst: IReg, global: GlobalID) -> io::Result<()> {
+    fn set_global_ptr(&mut self, dst: IReg, global: GlobalID) -> io::Result<()> {
         let name = &self.module[global].name;
         self.out.lea(RBX, Mem::new() + name)?;
-        let dst_mem = self.regs[&dst];
-        self.out.mov(dst_mem, RBX)?;
-
+        self.move_reg_to_ireg(dst, RBX)?;
         Ok(())
     }
-    fn gen_set_arr_splat(&mut self, dst: IReg, value: IReg, size: u64) -> io::Result<()> {
-        let from = self.regs[&value];
-        let to = self.regs[&dst];
-        let layout = self.module[value].ty.layout(self.module);
-        let stride = layout.size();
+    fn gen_set_array_splat(&mut self, dst: IReg, value: Value) -> io::Result<()> {
+        let Ty::Arr(arr) = self.module[dst].ty else { panic!() };
+        let elem = self.module[arr].element;
+        let size = self.module[arr].size;
 
-        for i in 0..size {
-            let offset = i * stride;
-            self.memcpy(to + offset, from, layout)?;
+        let elem_layout = elem.layout(self.module);
+        let (_, stride) = elem_layout.repeated(size);
+
+        let base = self.regs[&dst];
+
+        if let Value::Int(val, ty) = value {
+
+            let (rax, op) = match ty {
+                ITy::I8 => (AL, Nasm::rep_stosb as fn(&mut Nasm<O>) -> io::Result<()>),
+                ITy::I16 => (AX, Nasm::rep_stosw as fn(&mut Nasm<O>) -> io::Result<()>),
+                ITy::I32 => (EAX, Nasm::rep_stosd as fn(&mut Nasm<O>) -> io::Result<()>),
+                ITy::I64 => (RAX, Nasm::rep_stosq as fn(&mut Nasm<O>) -> io::Result<()>),
+            };
+            self.out.mov(rax, val)?;
+            self.out.mov(RCX, size)?;
+            self.out.lea(RDI, base)?;
+            op(&mut self.out)?;
+        }
+        else {
+            for i in 0..size {
+                let offset = i * stride;
+                let to = base + offset;
+                self.move_value_to_mem(to, value)?;
+            }
         }
 
         Ok(())
     }
     fn gen_set_record(&mut self, dst: IReg, args: ArgsID) -> io::Result<()> {
-        let Ty::Rec(ty) = self.module[dst].ty else {
-            panic!()
+        let Ty::Rec(rec) = self.module[dst].ty else { panic!() };
+        let (_, offsets) = self.rec_layout(rec);
+        let args = &self.module[args].regs;
+        let base = self.regs[&dst];
+        
+        for (&arg, offset) in args.into_iter().zip(offsets) {
+            let to = base + offset;
+            self.move_value_to_mem(to, arg)?;
+        }
+
+        Ok(())
+    }
+    fn gen_binary(&mut self, op: Binary, dst: IReg, a: Value, b: Value) -> io::Result<()> {
+        match op {
+            Binary::Add => self.gen_add(dst, a, b)?,
+            Binary::Sub => self.gen_sub(dst, a, b)?,
+            Binary::Mul => todo!(),
+            Binary::IDiv => todo!(),
+            Binary::UDiv => self.gen_udiv(dst, a, b)?,
+            Binary::IMod => todo!(),
+            Binary::UMod => self.gen_umod(dst, a, b)?,
+            Binary::And => todo!(),
+            Binary::Or => todo!(),
+            Binary::Xor => todo!(),
+            Binary::Shl => todo!(),
+            Binary::Shr => todo!(),
+            Binary::Sar => todo!(),
+            Binary::Test(test) => self.gen_test(test, dst, a, b)?,
+        }
+
+        Ok(())
+    }
+    fn gen_add(&mut self, dst: IReg, a: Value, b: Value) -> io::Result<()> {
+        let at = self.move_value_to_reg(RAX, a)?;
+        let size = self.ty_rsize(at);
+
+        if let Value::Int(bval, _) = b {
+            self.out.add(RAX + size, bval)?;
+        }
+        else {
+            self.move_value_to_reg(RDX, b)?;
+            self.out.add(RAX + size, RDX + size)?;
+        }
+        self.move_reg_to_ireg(dst, RAX)?;
+
+        Ok(())
+    }
+    fn gen_sub(&mut self, dst: IReg, a: Value, b: Value) -> io::Result<()> {
+        let at = self.move_value_to_reg(RAX, a)?;
+        let size = self.ty_rsize(at);
+
+        if let Value::Int(bval, _) = b {
+            self.out.sub(RAX + size, bval)?;
+        }
+        else {
+            self.move_value_to_reg(RDX, b)?;
+            self.out.sub(RAX + size, RDX + size)?;
+        }
+        self.move_reg_to_ireg(dst, RAX)?;
+
+        Ok(())
+    }
+    fn gen_udiv(&mut self, dst: IReg, a: Value, b: Value) -> io::Result<()> {
+        self.out.xor(EAX, EAX)?;
+        let at = self.move_value_to_reg(RAX, a)?;
+        self.move_value_to_reg(RCX, b)?;
+        self.out.xor(EDX, EDX)?;
+        let size = self.ty_rsize(at);
+        self.out.div(RCX + size)?;
+        self.move_reg_to_ireg(dst, RAX)?;
+        Ok(())
+    }
+    fn gen_umod(&mut self, dst: IReg, a: Value, b: Value) -> io::Result<()> {
+        self.out.xor(EAX, EAX)?;
+        let at = self.move_value_to_reg(RAX, a)?;
+        self.move_value_to_reg(RCX, b)?;
+        self.out.xor(EDX, EDX)?;
+        let size = self.ty_rsize(at);
+        self.out.div(RCX + size)?;
+        
+        let Ty::Int(ty) = at else { panic!() };
+        if ty == ITy::I8 {
+            self.out.shr(AX, 8)?;
+            self.move_reg_to_ireg(dst, AX)?;
+        }
+        else {
+            self.move_reg_to_ireg(dst, RDX)?;
+        }
+
+
+        Ok(())
+    }
+    fn gen_test(&mut self, op: Test, dst: IReg, a: Value, b: Value) -> io::Result<()> {
+        let cc = match op {
+            Test::Equal => Cc::E,
+            Test::NotEqual => Cc::Ne,
+            Test::Above => Cc::A,
+            Test::AboveEqual => Cc::Ae,
+            Test::Below => Cc::B,
+            Test::BelowEqual => Cc::Be,
+            Test::Greater => Cc::G,
+            Test::GreaterEqual => Cc::Ge,
+            Test::Less => Cc::L,
+            Test::LessEqual => Cc::Le,
         };
-        let (_layout, offsets) = self.rec_layout(ty);
 
-        let dst_mem = self.regs[&dst];
+        let at = self.move_value_to_reg(RAX, a)?;
+        self.move_value_to_reg(RDX, b)?;
 
-        for (&arg, offset) in self.module[args].regs.iter().zip(offsets) {
-            let arg_ty = self.module[arg].ty;
-            let arg_layout = arg_ty.layout(self.module);
-            let arg_mem = self.regs[&arg];
-            self.memcpy(dst_mem + offset, arg_mem, arg_layout)?;
+        let size = self.ty_rsize(at);
+        self.out.cmp(RAX + size, RDX + size)?;
+        self.out.setcc(cc, AL)?;
+
+        self.move_reg_to_ireg(dst, AL)?;
+
+        Ok(())
+    }
+    fn gen_unary(&mut self, op: Unary, dst: IReg, a: Value) -> io::Result<()> {
+        match op {
+            Unary::Neg => self.gen_neg(dst, a)?,
+            Unary::Not => todo!(),
+            Unary::Sext => self.gen_sext(dst, a)?,
+            Unary::Zext => todo!(),
+            Unary::Trunc => self.gen_trunc(dst, a)?,
+            Unary::IntToPtr => todo!(),
+            Unary::PtrToInt => todo!(),
+            Unary::Freeze => todo!(),
         }
 
         Ok(())
     }
-
-    fn gen_add(&mut self, dst: IReg, a: IReg, b: IReg) -> io::Result<()> {
-        let ty = self.module[a].ty.as_int();
-        let size = self.int_rsize(ty);
-        let rax = RAX + size;
-        let rdx = RDX + size;
-
-        let ap = self.regs[&a];
-        let bp = self.regs[&b];
-        let dp = self.regs[&dst];
-
-        self.out.mov(rax, ap)?;
-        self.out.mov(rdx, bp)?;
-        self.out.add(rax, rdx)?;
-        self.out.mov(dp, rax)?;
-
+    fn gen_neg(&mut self, dst: IReg, a: Value) -> io::Result<()> {
+        let at = self.move_value_to_reg(RAX, a)?;
+        let size = self.ty_rsize(at);
+        self.out.neg(RAX + size)?;
+        self.move_reg_to_ireg(dst, RAX)?;
         Ok(())
     }
-    fn gen_sub(&mut self, dst: IReg, a: IReg, b: IReg) -> io::Result<()> {
-        let ty = self.module[a].ty.as_int();
-        let size = self.int_rsize(ty);
-        let rax = RAX + size;
-        let rdx = RDX + size;
-
-        let ap = self.regs[&a];
-        let bp = self.regs[&b];
-        let dp = self.regs[&dst];
-
-        self.out.mov(rax, ap)?;
-        self.out.mov(rdx, bp)?;
-        self.out.sub(rax, rdx)?;
-        self.out.mov(dp, rax)?;
-
+    fn gen_sext(&mut self, dst: IReg, a: Value) -> io::Result<()> {
+        let at = self.move_value_to_reg(RAX, a)?;
+        let from_size = self.ty_rsize(at);
+        let to_size = self.ty_rsize(self.module[dst].ty);
+        self.out.movsx(RAX + to_size, RAX + from_size)?;
+        self.move_reg_to_ireg(dst, RAX)?;
         Ok(())
     }
-    fn gen_mul(&mut self, dst: IReg, a: IReg, b: IReg) -> io::Result<()> {
-        let ty = self.module[a].ty.as_int();
-        let size = self.int_rsize(ty);
-        let rax = RAX + size;
-        let rdx = RDX + size;
-
-        let ap = self.regs[&a];
-        let bp = self.regs[&b];
-        let dp = self.regs[&dst];
-
-        self.out.mov(rax, ap)?;
-        self.out.mov(rdx, bp)?;
-        self.out.imul2(rax, rdx)?;
-        self.out.mov(dp, rax)?;
-
+    fn gen_trunc(&mut self, dst: IReg, a: Value) -> io::Result<()> {
+        self.move_value_to_reg(RAX, a)?;
+        self.move_reg_to_ireg(dst, RAX)?;
         Ok(())
     }
-    fn gen_udiv(&mut self, dst: IReg, a: IReg, b: IReg) -> io::Result<()> {
-        let ty = self.module[a].ty.as_int();
-        let size = self.int_rsize(ty);
-        let rax = RAX + size;
-        let rcx = RCX + size;
+    fn gen_select(&mut self, dst: IReg, c: Value, a: Value, b: Value) -> io::Result<()> {
+        let at = self.module[dst].ty;
 
-        let ap = self.regs[&a];
-        let bp = self.regs[&b];
-        let dp = self.regs[&dst];
+        self.move_value_to_reg(RCX, c)?;
 
-        self.out.xor(EAX, EAX)?;
-        self.out.xor(EDX, EDX)?;
-        self.out.mov(rax, ap)?;
-        self.out.mov(rcx, bp)?;
-        self.out.div(rcx)?;
-        self.out.mov(dp, rax)?;
+        if self.ty_fits_reg(at) {
+            let rsize = self.ty_rsize(at);
+            self.move_value_to_reg(RAX, a)?;
+            self.move_value_to_reg(RDX, b)?;
+            self.out.cmp(CL, 0)?;
 
-        Ok(())
-    }
-    fn gen_idiv(&mut self, dst: IReg, a: IReg, b: IReg) -> io::Result<()> {
-        let ty = self.module[a].ty.as_int();
-        let size = self.int_rsize(ty);
-        let rax = RAX + size;
-        let rcx = RCX + size;
-
-        let ap = self.regs[&a];
-        let bp = self.regs[&b];
-        let dp = self.regs[&dst];
-
-        self.out.xor(EAX, EAX)?;
-        self.out.mov(rax, ap)?;
-
-        match ty {
-            ITy::I8 => self.out.movsx(AX, AL)?,
-            ITy::I16 => self.out.cwd()?,
-            ITy::I32 => self.out.cdq()?,
-            ITy::I64 => self.out.cqo()?,
+            self.out.cmov(Cc::E, RAX + rsize, RDX + rsize)?;
+            self.move_reg_to_ireg(dst, RAX)?;
         }
+        else {   
+            let take_b = &self.get_local_label();
+            let end = &self.get_local_label();
+            
+            self.out.jcc(Cc::E, take_b)?;
+            
+            self.move_value_to_ireg(dst, a)?;
+            self.out.jmp(end)?;
+            
+            self.out.label(take_b)?;
+            self.move_value_to_ireg(dst, b)?;
+            
 
-        self.out.mov(rcx, bp)?;
-        self.out.div(rcx + size)?;
-        self.out.mov(dp, rax)?;
-
-        Ok(())
-    }
-    fn gen_umod(&mut self, dst: IReg, a: IReg, b: IReg) -> io::Result<()> {
-        let ty = self.module[a].ty.as_int();
-        let size = self.int_rsize(ty);
-        let rax = RAX + size;
-        let rdx = RDX + size;
-        let rcx = RCX + size;
-
-        let ap = self.regs[&a];
-        let bp = self.regs[&b];
-        let dp = self.regs[&dst];
-
-        self.out.xor(EAX, EAX)?;
-        self.out.xor(EDX, EDX)?;
-        self.out.mov(rax, ap)?;
-        self.out.mov(rcx, bp)?;
-        self.out.div(rcx)?;
-
-        if ty == ITy::I8 {
-            self.out.shr(AX, 8)?;
-            self.out.mov(dp, AL)?;
-        } else {
-            self.out.mov(dp, rdx)?;
+            self.out.label(end)?;
         }
 
         Ok(())
     }
-    fn gen_imod(&mut self, dst: IReg, a: IReg, b: IReg) -> io::Result<()> {
-        let ty = self.module[a].ty.as_int();
-        let size = self.int_rsize(ty);
-        let rax = RAX + size;
-        let rdx = RDX + size;
-        let rcx = RCX + size;
-
-        let ap = self.regs[&a];
-        let bp = self.regs[&b];
-        let dp = self.regs[&dst];
-
-        self.out.xor(EAX, EAX)?;
-        self.out.mov(rax, ap)?;
-
-        match ty {
-            ITy::I8 => self.out.movsx(AX, AL)?,
-            ITy::I16 => self.out.cwd()?,
-            ITy::I32 => self.out.cdq()?,
-            ITy::I64 => self.out.cqo()?,
-        }
-
-        self.out.mov(rcx, bp)?;
-        self.out.div(rcx + size)?;
-
-        if ty == ITy::I8 {
-            self.out.shr(AX, 8)?;
-            self.out.mov(dp, AL)?;
-        } else {
-            self.out.mov(dp, rdx)?;
-        }
-
-        Ok(())
-    }
-    fn gen_test_eq(&mut self, dst: IReg, a: IReg, b: IReg, ne: bool) -> io::Result<()> {
-        let ty = self.module[a].ty;
-        let size = self.ty_rsize(ty);
-        let rax = RAX + size;
-
-        let cc = if ne { Cc::Ne } else { Cc::E };
-
-        let a_mem = self.regs[&a];
-        let b_mem = self.regs[&b];
-        let dst_mem = self.regs[&dst];
-        self.out.mov(rax, a_mem)?;
-        self.out.cmp(rax, b_mem)?;
-        self.out.setcc(cc, CL)?;
-        self.out.mov(dst_mem, CL)?;
-
-        Ok(())
-    }
-    fn gen_test(&mut self, dst: IReg, a: IReg, b: IReg, cc: Cc) -> io::Result<()> {
-        let ty = self.module[a].ty;
-        let size = self.ty_rsize(ty);
-        let rax = RAX + size;
-
-        let a_mem = self.regs[&a];
-        let b_mem = self.regs[&b];
-        let dst_mem = self.regs[&dst];
-
-        self.out.mov(rax, a_mem)?;
-        self.out.cmp(rax, b_mem)?;
-        self.out.setcc(cc, CL)?;
-        self.out.mov(dst_mem, CL)?;
-
-        Ok(())
-    }
-    fn gen_neg(&mut self, dst: IReg, a: IReg) -> io::Result<()> {
-        let ty = self.module[a].ty.as_int();
-        let size = self.int_rsize(ty);
-        let rax = RAX + size;
-
-        let a_mem = self.regs[&a];
-        let dst_mem = self.regs[&dst];
-
-        self.out.mov(rax, a_mem)?;
-        self.out.neg(rax)?;
-        self.out.mov(dst_mem, rax)?;
-
-        Ok(())
-    }
-    fn gen_sext(&mut self, dst: IReg, a: IReg) -> io::Result<()> {
-        let to_ty = self.module[dst].ty.as_int();
-        let from_ty = self.module[a].ty.as_int();
-        let to_size = self.int_rsize(to_ty);
-        let from_size = self.int_rsize(from_ty);
-        let a_ptr = self.regs[&a];
-        let dst_ptr = self.regs[&dst];
-
-        let reg = RAX + to_size;
-
-        self.out.movsx(reg, a_ptr + from_size)?;
-        self.out.mov(dst_ptr, reg)?;
-
-        Ok(())
-    }
-    fn gen_zext(&mut self, dst: IReg, a: IReg) -> io::Result<()> {
-        let to_ty = self.module[dst].ty.as_int();
-        let from_ty = self.module[a].ty.as_int();
-        let to_size = self.int_rsize(to_ty);
-        let from_size = self.int_rsize(from_ty);
-        let a_ptr = self.regs[&a];
-        let dst_ptr = self.regs[&dst];
-
-        let reg = RAX + to_size;
-
-        self.out.movzx(reg, a_ptr + from_size)?;
-        self.out.mov(dst_ptr, reg)?;
-
-        Ok(())
-    }
-    fn gen_trunc(&mut self, dst: IReg, a: IReg) -> io::Result<()> {
-        let to_ty = self.module[dst].ty.as_int();
-        let from_ty = self.module[a].ty.as_int();
-        let to_size = self.int_rsize(to_ty);
-        let from_size = self.int_rsize(from_ty);
-        let a_ptr = self.regs[&a];
-        let dst_ptr = self.regs[&dst];
-
-        let reg = RAX + to_size;
-
-        self.out.mov(reg + from_size, a_ptr)?;
-        self.out.mov(dst_ptr, reg)?;
-
-        Ok(())
-    }
-
-    fn gen_select(&mut self, dst: IReg, c: IReg, a: IReg, b: IReg) -> io::Result<()> {
-        let dst_mem = self.regs[&dst];
-        let c_mem = self.regs[&c];
-        let a_mem = self.regs[&a];
-        let b_mem = self.regs[&b];
-
-        let ty = self.module[a].ty;
-        let size = self.ty_rsize(ty);
-        let rax = RAX + size;
-
-        self.out.mov(rax, a_mem)?;
-        self.out.mov(CL, c_mem)?;
-        self.out.cmp(CL, 0)?;
-        self.out.cmov(Cc::E, rax, b_mem)?;
-        self.out.mov(dst_mem, rax)?;
-
-        Ok(())
-    }
-
     fn gen_load(&mut self, dst: IReg, ptr: IReg) -> io::Result<()> {
-        let dst_mem = self.regs[&dst];
-        let ty = self.module[dst].ty;
-        let layout = ty.layout(self.module);
-
-        let ptr_mem = self.regs[&ptr];
-        self.out.mov(RBX, ptr_mem)?;
-        self.memcpy(dst_mem, RBX.mem(), layout)?;
-
-        Ok(())
-    }
-    fn gen_store(&mut self, ptr: IReg, value: IReg) -> io::Result<()> {
-        let ptr_mem = self.regs[&ptr];
-        self.out.mov(RBX, ptr_mem)?;
-        let value_mem = self.regs[&value];
-        let layout = self.module[value].ty.layout(self.module);
-        self.memcpy(RBX.mem(), value_mem, layout)?;
+        if let Some(&mem) = self.ptrs.get(&ptr) {
+            self.move_mem_to_ireg(dst, mem)?;
+            
+        }
+        else {   
+            self.move_ireg_to_reg(RBX, ptr)?;
+            self.move_mem_to_ireg(dst, RBX.mem())?;
+        }
 
         Ok(())
     }
+    fn gen_store(&mut self, ptr: IReg, value: Value) -> io::Result<()> {
+        if let Some(&mem) = self.ptrs.get(&ptr) {
+            self.move_value_to_mem(mem, value)?;
+        }
+        else {   
+            self.move_ireg_to_reg(RBX, ptr)?;
+            self.move_value_to_mem(RBX.mem(), value)?;
+        }
 
+        Ok(())
+    }
     fn gen_jump(&mut self, tgt: JumpTarget) -> io::Result<()> {
         self.perform_jump(tgt)?;
+
         Ok(())
     }
-    fn gen_branch(&mut self, c: IReg, t: JumpTarget, f: JumpTarget) -> io::Result<()> {
-        let c_mem = self.regs[&c];
-        self.out.mov(AL, c_mem)?;
+    fn gen_branch(&mut self, c: Value, t: JumpTarget, f: JumpTarget) -> io::Result<()> {
+        self.move_value_to_reg(AL, c)?;
         self.out.cmp(AL, 0)?;
 
-        let ta = !self.module[t.args].regs.is_empty();
-        let fa = !self.module[f.args].regs.is_empty();
+        let targs = !self.module[t.args].regs.is_empty();
+        let fargs = !self.module[f.args].regs.is_empty();
 
-        match (ta, fa) {
-            (true, true) => {
-                let take_false = self.get_local_label();
+        match (targs, fargs) {
+            (false, false) => {
+                let then_label = &self.get_block_label(t.block);
+                let else_label = &self.get_block_label(f.block);
 
-                self.out.jcc(Cc::E, &take_false)?;
-                self.perform_jump(t)?;
+                self.out.jcc(Cc::Ne, then_label)?;
+                self.out.jmp(else_label)?;
+            }
+            (false, true) => {
+                let then_label = &self.get_block_label(t.block);
 
-                self.out.label(&take_false)?;
+                self.out.jcc(Cc::Ne, then_label)?;
                 self.perform_jump(f)?;
             }
             (true, false) => {
-                let false_label = self.get_block_label(f.block);
-                self.out.jcc(Cc::E, &false_label)?;
+                let else_label = &self.get_block_label(f.block);
+
+                self.out.jcc(Cc::E, else_label)?;
                 self.perform_jump(t)?;
             }
-            (false, true) => {
-                let true_label = self.get_block_label(t.block);
-                self.out.jcc(Cc::Ne, &true_label)?;
+            (true, true) => {
+                let else_branch = &self.get_local_label();
+                
+                self.out.jcc(Cc::E, else_branch)?;
+                self.perform_jump(t)?;
+
+                self.out.label(else_branch)?;
                 self.perform_jump(f)?;
-            }
-            (false, false) => {
-                let false_label = self.get_block_label(f.block);
-                let true_label = self.get_block_label(t.block);
-                self.out.jcc(Cc::E, &false_label)?;
-                self.out.jmp(&true_label)?;
             }
         }
 
         Ok(())
     }
-    fn gen_call(&mut self, dst: IReg, fun: FunID, args: ArgsID) -> io::Result<()> {
-        let cc = self.module[fun].cc;
-        match cc {
-            CallConv::Simple => self.gen_call_simple_cc(dst, fun, args)?,
+    fn gen_call(&mut self, dst: IReg, fid: FunID, args: ArgsID) -> io::Result<()> {
+        match self.module[fid].cc {
+            CallConv::Simple => self.gen_call_simple_cc(dst, fid, args)?,
             CallConv::C => todo!(),
             CallConv::SysVEntry => todo!(),
         }
+
         Ok(())
     }
-    fn gen_ret(&mut self, value: IReg) -> io::Result<()> {
-        let fid = self.in_fun.unwrap();
-        let cc = self.module[fid].cc;
-        match cc {
+    fn gen_ret(&mut self, value: Value) -> io::Result<()> {
+        let fun = self.in_fun.unwrap();
+        match self.module[fun].cc {
             CallConv::Simple => self.gen_ret_simple_cc(value)?,
             CallConv::C => todo!(),
             CallConv::SysVEntry => todo!(),
@@ -767,101 +648,71 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
 
         Ok(())
     }
+    fn gen_index_array(&mut self, dst: IReg, ptr: IReg, elem: Ty, index: Value) -> io::Result<()> {
+        self.move_ireg_to_reg(RBX, ptr)?;
+        self.move_value_to_reg(RAX, index)?;
 
-    fn gen_index_array(&mut self, dst: IReg, ptr: IReg, elem: Ty, index: IReg) -> io::Result<()> {
-        let index_mem = self.regs[&index];
-        self.out.mov(RBX, index_mem)?;
         let layout = elem.layout(self.module);
         let size = layout.size();
-        if size == 0 {
-            self.out.xor(EBX, EBX)?;
-        } else if size == 1 {
-            ()
-        } else if size.is_power_of_two() {
-            let shift = size.checked_ilog2().unwrap();
-            self.out.shl(RBX, shift)?;
-        } else {
-            self.out.imul2(RBX, size)?;
+        match size {
+            0 => self.out.xor(EAX, EAX)?,
+            1 => (),
+            or if or.is_power_of_two() => {
+                let log = or.checked_ilog2().unwrap();
+                self.out.shl(RAX, log)?;
+            }
+            or => {
+                self.out.imul2(RAX, or)?;
+            }
         }
 
-        let base_mem = self.regs[&ptr];
-        self.out.add(RBX, base_mem)?;
-
-        let dst_mem = self.regs[&dst];
-        self.out.mov(dst_mem, RBX)?;
+        self.out.add(RBX, RAX)?;
+        self.move_reg_to_ireg(dst, RBX)?;
 
         Ok(())
     }
     fn gen_get_member(&mut self, dst: IReg, rec: IReg, index: u64) -> io::Result<()> {
-        let Ty::Rec(ty) = self.module[rec].ty else {
-            panic!()
-        };
-        let (_, offsets) = self.rec_layout(ty);
-        let index = index as usize;
-        let offset = offsets[index];
-        let ty = self.module[ty].members[index];
-        let layout = ty.layout(self.module);
-        let dst_mem = self.regs[&dst];
-        let rec_mem = self.regs[&rec] + offset;
+        let Ty::Rec(rty) = self.module[rec].ty else { panic!() };
+        let (_, offsets) = self.rec_layout(rty);
+        let offset = offsets[index as usize];
+        let base = self.regs[&rec];
 
-        self.memcpy(dst_mem, rec_mem, layout)?;
+        let from = base + offset;
+        self.move_mem_to_ireg(dst, from)?;
+
         Ok(())
     }
-
-    fn gen_syscall_linux_x86_64(
-        &mut self,
-        dst: IReg,
-        call_num: IReg,
-        args: ArgsID,
-    ) -> io::Result<()> {
+    fn gen_syscall_linux_x64(&mut self, dst: IReg, call_num: Value, args: ArgsID) -> io::Result<()> {
         assert_eq!(self.os, Some(Os::Linux));
-        let call_num_ptr = self.regs[&call_num];
 
-        self.out.mov(RAX, call_num_ptr)?;
-
-        let params = [RDI, RSI, RDX, R10, R8, R9];
-        for (arg, param) in self.module[args].regs.iter().copied().zip(params) {
-            let arg_ptr = self.regs[&arg];
-            let arg_ty = self.module[arg].ty;
-            let arg_layout = arg_ty.layout(self.module);
-            let reg_size = self.layout_rsize(arg_layout);
-            if reg_size != RSize::Quad {
-                let e = param + RSize::Double;
-                self.out.xor(e, e)?;
-            }
-            let reg = param + reg_size;
-            self.out.mov(reg, arg_ptr)?;
-        }
-
-        self.out.syscall()?;
-
-        let dst_ptr = self.regs[&dst];
-        let dst_ty = self.module[dst].ty;
-        if dst_ty != Ty::Void {
-            let dst_layout = dst_ty.layout(self.module);
-            let reg = RAX + self.layout_rsize(dst_layout);
-            self.out.mov(dst_ptr, reg)?;
-        }
-
-        Ok(())
-    }
-
-    fn perform_jump(&mut self, tgt: JumpTarget) -> io::Result<()> {
-        let block = tgt.block;
-        let args = tgt.args;
-
-        let params = &self.module[block].params;
+        let regs = [RDI, RSI, RDX, R10, R8, R9];
         let args = &self.module[args].regs;
 
-        for (&p, &a) in params.iter().zip(args) {
-            let a_mem = self.regs[&a];
-            let p_mem = self.regs[&p];
-            let layout = self.module[a].ty.layout(self.module);
-            self.memcpy(p_mem, a_mem, layout)?;
+        for (&arg, reg) in args.into_iter().zip(regs) {
+            self.out.xor(reg + RSize::Double, reg + RSize::Double)?;
+            self.move_value_to_reg(reg, arg)?;
         }
 
-        let name = self.get_block_label(block);
-        self.out.jmp(&name)?;
+        self.out.xor(EAX, EAX)?;
+        self.move_value_to_reg(RAX, call_num)?;
+        self.out.syscall()?;
+
+        self.move_reg_to_ireg(dst, RAX)?;
+
+        Ok(())
+    }
+
+
+    fn perform_jump(&mut self, tgt: JumpTarget) -> io::Result<()> {
+        let name = &self.get_block_label(tgt.block);
+
+        let args = &self.module[tgt.args].regs;
+        let params = &self.module[tgt.block].params;
+        for (&param, &arg) in params.into_iter().zip(args) {
+            self.move_value_to_ireg(param, arg)?;
+        }
+
+        self.out.jmp(name)?;
 
         Ok(())
     }
@@ -880,15 +731,6 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
         self.local_counter += 1;
         format!(".L{id}")
     }
-    fn layout_rsize(&self, layout: Layout) -> RSize {
-        match layout.size() {
-            1 => RSize::Byte,
-            2 => RSize::Word,
-            4 => RSize::Double,
-            8 => RSize::Quad,
-            _ => unreachable!(),
-        }
-    }
     fn int_rsize(&self, int: ITy) -> RSize {
         match int {
             ITy::I8 => RSize::Byte,
@@ -905,6 +747,16 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
             Ty::Ptr => RSize::Quad,
             Ty::Arr(_arr_ty_id) => todo!(),
             Ty::Rec(_rec_ty_id) => todo!(),
+        }
+    }
+    fn ty_fits_reg(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Void => true,
+            Ty::Bool => true,
+            Ty::Int(_) => true,
+            Ty::Ptr => true,
+            Ty::Arr(_) => false,
+            Ty::Rec(_) => false,
         }
     }
     fn rec_layout(&self, ty: RecTyID) -> (Layout, Vec<u64>) {
@@ -946,19 +798,115 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
             return Ok(());
         }
 
-        let (reg, stride) = match layout.align() {
-            1 => (AL, 1),
-            2 => (AX, 2),
-            4 => (EAX, 4),
-            8.. => (RAX, 8),
-            _ => unreachable!(),
-        };
+        let needed_steps = layout.size() / layout.align().min(8);
 
-        for offset in (0..layout.size()).step_by(stride) {
-            self.out.mov(reg, from + offset)?;
-            self.out.mov(to + offset, reg)?;
+        if needed_steps > 2 {
+            self.out.lea(RDI, to)?;
+            self.out.lea(RSI, from)?;
+            let (divisor, op) = match layout.align() {
+                1 =>   (1, Nasm::rep_movsb as fn(&mut Nasm<O>) -> io::Result<()>),
+                2 =>   (2, Nasm::rep_movsw as fn(&mut Nasm<O>) -> io::Result<()>),
+                4 =>   (4, Nasm::rep_movsd as fn(&mut Nasm<O>) -> io::Result<()>),
+                8.. => (8, Nasm::rep_movsq as fn(&mut Nasm<O>) -> io::Result<()>),
+                _ => unreachable!(),
+            };
+            let count = layout.size() / divisor;
+            self.out.mov(RCX, count)?;
+            op(&mut self.out)?;
+        }
+        else {
+            let (reg, stride) = match layout.align() {
+                1 => (AL, 1),
+                2 => (AX, 2),
+                4 => (EAX, 4),
+                8.. => (RAX, 8),
+                _ => unreachable!(),
+            };
+            
+            for offset in (0..layout.size()).step_by(stride) {
+                self.out.mov(reg, from + offset)?;
+                self.out.mov(to + offset, reg)?;
+            }
         }
 
         Ok(())
     }
+    fn move_mem_to_ireg(&mut self, to: IReg, from: Mem) -> io::Result<Ty> {
+        if self.module[to].ty == Ty::Void { return Ok(Ty::Void); }
+        let ty = self.module[to].ty;
+        let to = self.regs[&to];
+        let layout = ty.layout(self.module);
+        self.memcpy(to, from, layout)?;
+        Ok(ty)
+    }
+    fn move_ireg_to_mem(&mut self, to: Mem, reg: IReg) -> io::Result<Ty> {
+        let ty = self.module[reg].ty;
+        if ty == Ty::Void { return Ok(Ty::Void); }
+
+
+        let from = self.regs[&reg];
+        let layout = ty.layout(self.module);
+        self.memcpy(to, from, layout)?;
+        Ok(ty)
+    }
+    fn move_ireg_to_reg(&mut self, to: Reg, from: IReg) -> io::Result<Ty> {
+        if self.module[from].ty == Ty::Void { return Ok(Ty::Void); }
+
+        let ty = self.module[from].ty;
+        let rsize = self.ty_rsize(ty);
+
+        
+        let to = to + rsize;
+        let from_mem = self.regs[&from];
+        
+        self.out.mov(to, from_mem)?;
+
+        Ok(ty)
+    }
+    fn move_reg_to_ireg(&mut self, to: IReg, from: Reg) -> io::Result<Ty> {
+        if self.module[to].ty == Ty::Void { return Ok(Ty::Void); }
+
+        let ty = self.module[to].ty;
+        let rsize = self.ty_rsize(ty);
+        let from = from + rsize;
+        let to_mem = self.regs[&to];
+        
+        self.out.mov(to_mem, from)?;
+
+        Ok(ty)
+    }
+    fn move_value_to_mem(&mut self, to: Mem, from: Value) -> io::Result<Ty> {
+        let ty = match from {
+            Value::Void => Ty::Void,
+            Value::Reg(reg_id) => self.move_ireg_to_mem(to, reg_id)?,
+            Value::Bool(value) => { self.out.mov(to + RSize::Byte, value as u8)?; Ty::Bool},
+            Value::Int(value, ity) => {
+                let rsize = self.int_rsize(ity);
+                self.out.mov(to + rsize, value)?;
+                ity.into()
+            }
+        };
+
+        Ok(ty)
+    }
+    fn move_value_to_ireg(&mut self, to: IReg, from: Value) -> io::Result<Ty> {
+        let to_mem = self.regs[&to];
+        self.move_value_to_mem(to_mem, from)
+    }
+    fn move_value_to_reg(&mut self, to: Reg, from: Value) -> io::Result<Ty> {
+        
+        let ty = match from {
+            Value::Void => Ty::Void,
+            Value::Reg(reg_id) => self.move_ireg_to_reg(to, reg_id)?,
+            Value::Bool(value) => { self.out.mov(to + RSize::Double, value as u32)?; Ty::Bool },
+            Value::Int(value, ity) => {
+                let rsize = self.int_rsize(ity);
+                self.out.mov(to + rsize, value)?;
+                ity.into()
+            }
+        };
+
+        Ok(ty)
+    }
+
 }

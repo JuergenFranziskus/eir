@@ -15,6 +15,13 @@ impl Reg {
     pub fn mem(self) -> Mem<'static> {
         Mem::new() + self
     }
+
+    pub fn name(self) -> RName {
+        self.0
+    }
+    pub fn size(self) -> RSize {
+        self.1
+    }
 }
 impl Add<RName> for Reg {
     type Output = Self;

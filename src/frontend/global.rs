@@ -1,6 +1,6 @@
 use std::ops::{Index, IndexMut};
 
-use crate::frontend::types::Ty;
+use crate::frontend::{instruction::Value, types::Ty};
 
 pub struct Global {
     pub id: GlobalID,
@@ -42,53 +42,12 @@ pub enum GlobalMode {
 }
 
 pub enum GlobalInitializer {
-    Bool(bool),
-    Int(i64),
+    Value(Value),
     String(String),
 }
-impl From<bool> for GlobalInitializer {
-    fn from(value: bool) -> Self {
-        Self::Bool(value)
-    }
-}
-impl From<u8> for GlobalInitializer {
-    fn from(value: u8) -> Self {
-        Self::Int(value.into())
-    }
-}
-impl From<i8> for GlobalInitializer {
-    fn from(value: i8) -> Self {
-        Self::Int(value.into())
-    }
-}
-impl From<u16> for GlobalInitializer {
-    fn from(value: u16) -> Self {
-        Self::Int(value.into())
-    }
-}
-impl From<i16> for GlobalInitializer {
-    fn from(value: i16) -> Self {
-        Self::Int(value.into())
-    }
-}
-impl From<u32> for GlobalInitializer {
-    fn from(value: u32) -> Self {
-        Self::Int(value.into())
-    }
-}
-impl From<i32> for GlobalInitializer {
-    fn from(value: i32) -> Self {
-        Self::Int(value.into())
-    }
-}
-impl From<u64> for GlobalInitializer {
-    fn from(value: u64) -> Self {
-        Self::Int(value.cast_signed())
-    }
-}
-impl From<i64> for GlobalInitializer {
-    fn from(value: i64) -> Self {
-        Self::Int(value)
+impl<T: Into<Value>> From<T> for GlobalInitializer {
+    fn from(value: T) -> Self {
+        Self::Value(value.into())
     }
 }
 impl From<String> for GlobalInitializer {

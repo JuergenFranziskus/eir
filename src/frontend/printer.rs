@@ -8,7 +8,7 @@ use crate::{
         block::BlockID,
         function::FunID,
         global::GlobalID,
-        instruction::{ArgsID, Binary, Instr, JumpTarget, Test, Unary},
+        instruction::{ArgsID, Binary, Instr, JumpTarget, Test, Unary, Value},
         module::Module,
         register::{RegID, VarID},
         types::{ITy, RecTyID, Ty},
@@ -117,17 +117,9 @@ impl<'a, O: Write> Printer<'a, O> {
         use Instr::*;
 
         match instr {
-            SetVoid(dst) => {
+            Set(dst, value) => {
                 self.print_assign(dst)?;
-                write!(self.o, "void")?;
-            }
-            SetBool(dst, value) => {
-                self.print_assign(dst)?;
-                write!(self.o, "{value}")?;
-            }
-            SetInt(dst, value) => {
-                self.print_assign(dst)?;
-                write!(self.o, "{value}")?;
+                self.print_value(value)?;
             }
             SetVarPtr(dst, var) => {
                 self.print_assign(dst)?;
@@ -148,11 +140,11 @@ impl<'a, O: Write> Printer<'a, O> {
                 self.print_assign(dst)?;
                 self.print_args("[ ", args, " ]")?;
             }
-            SetArraySplat(dst, value, size) => {
+            SetArraySplat(dst, value) => {
                 self.print_assign(dst)?;
-                write!(self.o, "[ {size} * ")?;
-                self.print_reg(value)?;
-                write!(self.o, " ]")?;
+                write!(self.o, "[[ ")?;
+                self.print_value(value)?;
+                write!(self.o, " ]]")?;
             }
             SetRecord(dst, args) => {
                 self.print_assign(dst)?;
@@ -167,11 +159,11 @@ impl<'a, O: Write> Printer<'a, O> {
             Unary(op, dst, a) => self.print_unary(op, dst, a)?,
             Select { dst, c, a, b } => {
                 self.print_assign(dst)?;
-                self.print_reg(c)?;
+                self.print_value(c)?;
                 write!(self.o, " ? ")?;
-                self.print_reg(a)?;
+                self.print_value(a)?;
                 write!(self.o, " : ")?;
-                self.print_reg(b)?;
+                self.print_value(b)?;
             }
 
             Load { dst, ptr } => {
@@ -183,7 +175,7 @@ impl<'a, O: Write> Printer<'a, O> {
                 write!(self.o, "store ")?;
                 self.print_reg(ptr)?;
                 write!(self.o, " <- ")?;
-                self.print_reg(value)?;
+                self.print_value(value)?;
             }
 
             Jump(tgt) => {
@@ -192,7 +184,7 @@ impl<'a, O: Write> Printer<'a, O> {
             }
             Branch(c, t, f) => {
                 write!(self.o, "branch ")?;
-                self.print_reg(c)?;
+                self.print_value(c)?;
                 write!(self.o, ", ")?;
                 self.print_jump_target(t)?;
                 write!(self.o, ", ")?;
@@ -206,7 +198,7 @@ impl<'a, O: Write> Printer<'a, O> {
             }
             Ret(src) => {
                 write!(self.o, "ret ")?;
-                self.print_reg(src)?;
+                self.print_value(src)?;
             }
 
             IndexArray {
@@ -221,7 +213,7 @@ impl<'a, O: Write> Printer<'a, O> {
                 write!(self.o, ", ")?;
                 self.print_reg(ptr)?;
                 write!(self.o, ", ")?;
-                self.print_reg(index)?;
+                self.print_value(index)?;
             }
             IndexRecord {
                 dst,
@@ -246,7 +238,7 @@ impl<'a, O: Write> Printer<'a, O> {
             SyscallX64Linux(dst, call_num, args) => {
                 self.print_assign(dst)?;
                 write!(self.o, "syscall ")?;
-                self.print_reg(call_num)?;
+                self.print_value(call_num)?;
                 self.print_args("( ", args, " )")?;
             }
             or => write!(self.o, "UNPRINTABLE {or:?}")?,
@@ -255,7 +247,7 @@ impl<'a, O: Write> Printer<'a, O> {
         writeln!(self.o)?;
         Ok(())
     }
-    fn print_binary(&mut self, op: Binary, dst: RegID, a: RegID, b: RegID) -> io::Result<()> {
+    fn print_binary(&mut self, op: Binary, dst: RegID, a: Value, b: Value) -> io::Result<()> {
         self.print_assign(dst)?;
         let name = match op {
             Binary::Add => "add",
@@ -286,13 +278,13 @@ impl<'a, O: Write> Printer<'a, O> {
         };
 
         write!(self.o, "{name} ")?;
-        self.print_reg(a)?;
+        self.print_value(a)?;
         write!(self.o, ", ")?;
-        self.print_reg(b)?;
+        self.print_value(b)?;
 
         Ok(())
     }
-    fn print_unary(&mut self, op: Unary, dst: RegID, a: RegID) -> io::Result<()> {
+    fn print_unary(&mut self, op: Unary, dst: RegID, a: Value) -> io::Result<()> {
         self.print_assign(dst)?;
 
         let name = match op {
@@ -307,11 +299,36 @@ impl<'a, O: Write> Printer<'a, O> {
         };
 
         write!(self.o, "{name} ")?;
-        self.print_reg(a)?;
+        self.print_value(a)?;
 
         Ok(())
     }
 
+
+    fn print_value(&mut self, value: Value) -> io::Result<()> {
+        match value {
+            Value::Void => write!(self.o, "void")?,
+            Value::Bool(val) => write!(self.o, "{val}")?,
+            Value::Int(val, _) => write!(self.o, "{val}")?,
+            Value::Reg(reg) => self.print_reg(reg)?,
+        }
+
+        Ok(())
+    }
+    fn print_values(&mut self, prefix: &str, values: &[Value], suffix: &str) -> io::Result<()> {
+        write!(self.o, "{prefix}")?;
+        for (i, &reg) in values.iter().enumerate() {
+            let last = i == values.len() - 1;
+            self.print_value(reg)?;
+            if !last {
+                write!(self.o, ", ")?;
+            }
+        }
+
+        write!(self.o, "{suffix}")?;
+
+        Ok(())
+    }
     fn print_jump_target(&mut self, tgt: JumpTarget) -> io::Result<()> {
         self.print_block_id(tgt.block)?;
         let empty = self.module[tgt.args].regs.is_empty();
@@ -323,7 +340,7 @@ impl<'a, O: Write> Printer<'a, O> {
     }
     fn print_args(&mut self, prefix: &str, args: ArgsID, suffix: &str) -> io::Result<()> {
         let regs = &self.module[args].regs;
-        self.print_regs(prefix, regs, suffix)?;
+        self.print_values(prefix, regs, suffix)?;
         Ok(())
     }
     fn print_global_id(&mut self, gid: GlobalID) -> io::Result<()> {

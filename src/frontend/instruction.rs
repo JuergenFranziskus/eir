@@ -5,30 +5,28 @@ use crate::frontend::{
     function::FunID,
     global::GlobalID,
     register::{RegID, VarID},
-    types::{RecTyID, Ty},
+    types::{ITy, RecTyID, Ty},
 };
 
 #[repr(align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Instr {
-    SetVoid(RegID),
-    SetBool(RegID, bool),
-    SetInt(RegID, i64),
+    Set(RegID, Value),
     SetVarPtr(RegID, VarID),
     SetGlobalPtr(RegID, GlobalID),
     SetFunPtr(RegID, FunID),
     SetArray(RegID, ArgsID),
-    SetArraySplat(RegID, RegID, u64),
+    SetArraySplat(RegID, Value),
     SetRecord(RegID, ArgsID),
     SetPoison(RegID),
 
-    Binary(Binary, RegID, RegID, RegID),
-    Unary(Unary, RegID, RegID),
+    Binary(Binary, RegID, Value, Value),
+    Unary(Unary, RegID, Value),
     Select {
         dst: RegID,
-        c: RegID,
-        a: RegID,
-        b: RegID,
+        c: Value,
+        a: Value,
+        b: Value,
     },
 
     Load {
@@ -37,23 +35,23 @@ pub enum Instr {
     },
     Store {
         ptr: RegID,
-        value: RegID,
+        value: Value,
     },
 
     Jump(JumpTarget),
-    Branch(RegID, JumpTarget, JumpTarget),
+    Branch(Value, JumpTarget, JumpTarget),
     Call {
         dst: RegID,
         fun: FunID,
         args: ArgsID,
     },
-    Ret(RegID),
+    Ret(Value),
 
     IndexArray {
         dst: RegID,
         ptr: RegID,
         elem: Ty,
-        index: RegID,
+        index: Value,
     },
     IndexRecord {
         dst: RegID,
@@ -65,13 +63,13 @@ pub enum Instr {
     GetElement {
         dst: RegID,
         arr: RegID,
-        index: RegID,
+        index: Value,
     },
     SetElement {
         dst: RegID,
         arr: RegID,
-        index: RegID,
-        value: RegID,
+        index: Value,
+        value: Value,
     },
     GetMember {
         dst: RegID,
@@ -82,10 +80,10 @@ pub enum Instr {
         dst: RegID,
         rec: RegID,
         index: u64,
-        value: RegID,
+        value: Value,
     },
 
-    SyscallX64Linux(RegID, RegID, ArgsID),
+    SyscallX64Linux(RegID, Value, ArgsID),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -134,7 +132,7 @@ pub enum Test {
 
 pub struct Args {
     pub id: ArgsID,
-    pub regs: Vec<RegID>,
+    pub regs: Vec<Value>,
 }
 impl Args {
     pub(crate) fn new(id: ArgsID) -> Self {
@@ -164,4 +162,74 @@ impl IndexMut<ArgsID> for Vec<Args> {
 pub struct JumpTarget {
     pub block: BlockID,
     pub args: ArgsID,
+}
+
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Value {
+    Void,
+    Reg(RegID),
+    Bool(bool),
+    Int(i64, ITy),
+}
+impl Value {
+    pub fn as_reg(self) -> RegID {
+        let Self::Reg(reg) = self else { panic!() };
+        reg
+    }
+}
+impl From<()> for Value {
+    fn from(_value: ()) -> Self {
+        Self::Void
+    }
+}
+impl From<RegID> for Value {
+    fn from(value: RegID) -> Self {
+        Self::Reg(value)
+    }
+}
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+impl From<u8> for Value {
+    fn from(value: u8) -> Self {
+        Self::Int(value.into(), ITy::I8)
+    }
+}
+impl From<i8> for Value {
+    fn from(value: i8) -> Self {
+        Self::Int(value.into(), ITy::I8)
+    }
+}
+impl From<u16> for Value {
+    fn from(value: u16) -> Self {
+        Self::Int(value.into(), ITy::I16)
+    }
+}
+impl From<i16> for Value {
+    fn from(value: i16) -> Self {
+        Self::Int(value.into(), ITy::I16)
+    }
+}
+impl From<u32> for Value {
+    fn from(value: u32) -> Self {
+        Self::Int(value.into(), ITy::I32)
+    }
+}
+impl From<i32> for Value {
+    fn from(value: i32) -> Self {
+        Self::Int(value.into(), ITy::I32)
+    }
+}
+impl From<u64> for Value {
+    fn from(value: u64) -> Self {
+        Self::Int(value.cast_signed(), ITy::I64)
+    }
+}
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Self::Int(value, ITy::I64)
+    }
 }

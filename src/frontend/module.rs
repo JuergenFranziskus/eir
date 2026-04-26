@@ -5,7 +5,7 @@ use crate::{
         block::{Block, BlockID},
         function::{CallConv, Fun, FunID},
         global::{Global, GlobalID, GlobalInitializer, GlobalMode},
-        instruction::{Args, ArgsID, Instr},
+        instruction::{Args, ArgsID, Instr, Value},
         register::{Reg, RegID, Var, VarID},
         types::{ArrTy, ArrTyID, RecTy, RecTyID, Ty},
     },
@@ -139,7 +139,7 @@ impl Module {
         self.args.push(regs);
         id
     }
-    pub fn add_arg(&mut self, regs: ArgsID, reg: RegID) {
+    pub fn add_arg(&mut self, regs: ArgsID, reg: Value) {
         self.args[regs].regs.push(reg);
     }
 

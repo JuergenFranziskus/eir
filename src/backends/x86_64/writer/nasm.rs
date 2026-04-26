@@ -239,6 +239,11 @@ impl<O: Write> Nasm<O> {
         Ok(())
     }
 
+    fn print_rep_prefix(&mut self) -> io::Result<()> {
+        write!(self.o, "    rep ")?;
+        Ok(())
+    }
+
     fn print_nullary_instr(&mut self, name: &str) -> io::Result<()> {
         writeln!(self.o, "    {name}")?;
         Ok(())
@@ -400,6 +405,46 @@ impl<O: Write> Nasm<O> {
     }
     pub fn ret(&mut self) -> io::Result<()> {
         self.print_nullary_instr("ret")
+    }
+    pub fn rep_movsb(&mut self) -> io::Result<()> {
+        self.print_rep_prefix()?;
+        writeln!(self.o, "movsb")?;
+        Ok(())
+    }
+    pub fn rep_movsw(&mut self) -> io::Result<()> {
+        self.print_rep_prefix()?;
+        writeln!(self.o, "movsw")?;
+        Ok(())
+    }
+    pub fn rep_movsd(&mut self) -> io::Result<()> {
+        self.print_rep_prefix()?;
+        writeln!(self.o, "movsd")?;
+        Ok(())
+    }
+    pub fn rep_movsq(&mut self) -> io::Result<()> {
+        self.print_rep_prefix()?;
+        writeln!(self.o, "movsq")?;
+        Ok(())
+    }
+    pub fn rep_stosb(&mut self) -> io::Result<()> {
+        self.print_rep_prefix()?;
+        writeln!(self.o, "stosb")?;
+        Ok(())
+    }
+    pub fn rep_stosw(&mut self) -> io::Result<()> {
+        self.print_rep_prefix()?;
+        writeln!(self.o, "stosw")?;
+        Ok(())
+    }
+    pub fn rep_stosd(&mut self) -> io::Result<()> {
+        self.print_rep_prefix()?;
+        writeln!(self.o, "stosd")?;
+        Ok(())
+    }
+    pub fn rep_stosq(&mut self) -> io::Result<()> {
+        self.print_rep_prefix()?;
+        writeln!(self.o, "stosq")?;
+        Ok(())
     }
     pub fn rcl<'a, 'b>(
         &mut self,
