@@ -7,7 +7,7 @@ use crate::{
     frontend::{
         block::BlockID,
         function::FunID,
-        global::GlobalID,
+        global::{GlobalID, GlobalInitializer, GlobalMode},
         instruction::{ArgsID, Binary, Instr, JumpTarget, Test, Unary, Value},
         module::Module,
         register::{RegID, VarID},
@@ -40,6 +40,12 @@ impl<'a, O: Write> Printer<'a, O> {
         }
         writeln!(self.o)?;
         writeln!(self.o)?;
+        for global in self.module.globals() {
+            self.print_global(global)?;
+        }
+
+        writeln!(self.o)?;
+        writeln!(self.o)?;
 
         for fun in self.module.funs() {
             self.print_fun(fun)?;
@@ -55,6 +61,50 @@ impl<'a, O: Write> Printer<'a, O> {
         let ty = &self.module[rec];
         self.print_tys("{ ", &ty.members, " }")?;
 
+        Ok(())
+    }
+
+    fn print_global(&mut self, gid: GlobalID) -> io::Result<()> {
+        self.print_global_id(gid)?;
+
+        let name = &self.module[gid].name;
+        write!(self.o, ": {name} ")?;       
+        self.print_ty(self.module[gid].ty)?;
+        write!(self.o, " = ")?;
+
+         match &self.module[gid].mode {
+            GlobalMode::Extern => write!(self.o, "extern")?,
+            GlobalMode::Define { export, init } => {
+                if *export {
+                    write!(self.o, "export")?;
+                }
+
+                if let Some(init) = init {
+                    if *export {
+                        write!(self.o, " ")?;
+                    }
+
+                    self.print_global_initializer(init)?;
+                }
+            },
+        }
+        
+        writeln!(self.o, ";")?;
+
+        Ok(())
+    }
+    fn print_global_initializer(&mut self, init: &GlobalInitializer) -> io::Result<()> {
+        match init {
+            GlobalInitializer::Value(value) => self.print_value(*value)?,
+            GlobalInitializer::String(src) => {
+                write!(self.o, "\"")?;
+                for c in src.escape_default() {
+                    write!(self.o, "{c}")?;
+                }
+                write!(self.o, "\"")?;
+            }
+        }
+        
         Ok(())
     }
 

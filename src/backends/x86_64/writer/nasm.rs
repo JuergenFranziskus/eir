@@ -25,6 +25,10 @@ impl<O: Write> Nasm<O> {
         writeln!(self.o, "{label}:")?;
         Ok(())
     }
+    pub fn ext_symbol(&mut self, label: &str) -> io::Result<()> {
+        writeln!(self.o, "extern {label}")?;
+        Ok(())
+    }
     pub fn global(&mut self, label: &str) -> io::Result<()> {
         writeln!(self.o, "global {label}")?;
         Ok(())

@@ -44,6 +44,10 @@ pub struct CodeGenX86_64<'a, O> {
 
     in_fun: Option<FunID>,
 
+    free_regs: HashSet<RName>,
+    iregs_to_regs: HashMap<IReg, RName>,
+    regs_to_iregs: HashMap<RName, IReg>,
+    dirty_regs: HashSet<IReg>,
 }
 impl<'a, O: Write> CodeGenX86_64<'a, O> {
     pub fn new(out: O, module: &'a Module) -> Self {
@@ -66,6 +70,10 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
 
             in_fun: None,
 
+            free_regs: HashSet::new(),
+            iregs_to_regs: HashMap::new(),
+            regs_to_iregs: HashMap::new(),
+            dirty_regs: HashSet::new(),
         }
     }
 
@@ -84,7 +92,6 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
         self.out.text()?;
         for fid in self.module.funs() {
             self.gen_fun(fid)?;
-            self.out.spacing()?;
         }
 
         Ok(())
@@ -115,7 +122,13 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
                     match init {
                         GlobalInitializer::Value(_) => todo!(),
                         GlobalInitializer::String(string) => {
-                            self.out.db(string.as_bytes(), Some(name))?
+                            let bytes = string.as_bytes();
+                            if bytes.is_empty() {
+                                self.out.resb(0, Some(name))?
+                            }
+                            else {
+                                self.out.db(string.as_bytes(), Some(name))?
+                            }
                         }
                     }
                 } else {
@@ -127,6 +140,9 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
     }
     fn gen_fun(&mut self, fid: FunID) -> io::Result<()> {
         let Some(entry) = self.module[fid].entry_block else {
+            let name = &self.module[fid].name;
+            self.out.ext_symbol(name)?;
+            self.out.spacing()?;
             return Ok(());
         };
 
@@ -147,6 +163,8 @@ impl<'a, O: Write> CodeGenX86_64<'a, O> {
         }
 
         self.in_fun = None;
+
+        self.out.spacing()?;
         Ok(())
     }
     fn init_new_fun(&mut self) {
